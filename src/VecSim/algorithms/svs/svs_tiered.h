@@ -25,6 +25,13 @@ struct SVSInsertJob : public TieredInsertJob {
     // Written under flatIndexGuard, except Executing/Done which waitForJob() reads unlocked.
     enum class Status : uint8_t { Pending, Delayed, Parked, Executing, Done };
     std::atomic<Status> status{Status::Pending};
+    // The job is done with when both the pool has dispatched it and the flusher has dropped its
+    // vector from the flat buffer; either may come last, as another worker may ingest the vector
+    // before the pool gets to this job. Whoever brings this to zero deletes the job.
+    std::atomic<int> owners{2};
+    // Position in TieredSVSIndex::readyJobs, or NOT_READY once claimed for ingestion.
+    static constexpr size_t NOT_READY = SIZE_MAX;
+    size_t readyIndex{NOT_READY};
 
     SVSInsertJob(std::shared_ptr<VecSimAllocator> allocator, labelType label_, idType id_,
                  JobCallback insertCb, VecSimIndex *index_)
@@ -297,6 +304,37 @@ class TieredSVSIndex : public VecSimTieredIndex<DataType, float> {
     // inserts arriving during initialization do not occupy workers waiting for the build.
     vecsim_stl::vector<AsyncJob *> initInsertJobs;
 
+    // Insert jobs whose vector is already in the backend and still has to be dropped from the flat
+    // buffer. Dropping needs flatIndexGuard exclusively, which queries hold shared for a whole
+    // brute-force scan; so instead of every worker blocking on it per vector, a single flusher
+    // drains this list under one acquisition while the other workers keep ingesting lock-free.
+    // Guarded by pendingRemovalsGuard; labelToInsertJobs/invalidJobs retain ownership until the
+    // flusher drops and deletes the job.
+    std::mutex pendingRemovalsGuard;
+    std::vector<SVSInsertJob *> pendingRemovals;
+    bool removalFlushInProgress{false};
+
+    // Insert jobs not yet claimed for ingestion, so a worker running one insert job can take more
+    // of them: the pool hands out one insert job per query, and a query scanning a large flat
+    // buffer takes far longer than one insert, so one vector per dispatch cannot keep up with the
+    // backlog that makes the scans long. Jobs are pushed under flatIndexGuard exclusive and
+    // claimed under it shared, so readyJobsGuard orders the two; never take flatIndexGuard while
+    // holding it.
+    std::mutex readyJobsGuard;
+    std::vector<SVSInsertJob *> readyJobs;
+    // One extra vector ingested per this many vectors a query has to scan in the flat buffer: an
+    // insert costs about construction_window_size * graph_max_degree distance computations.
+    static constexpr size_t GREEDY_SCAN_RATIO = 4096;
+    // When pendingRemovals last went from empty to non-empty.
+    std::chrono::steady_clock::time_point pendingSince{};
+    // Pending count from which the flusher is allowed to hold queries back to get the flat lock.
+    // Written by the flusher under flatIndexGuard exclusive; read only by the flusher.
+    size_t flushThreshold{FLUSH_MIN_BATCH};
+    static constexpr size_t FLUSH_MIN_BATCH = 1024;
+    // Vectors sit in both tiers no longer than this before the flusher holds queries back.
+    static constexpr auto FLUSH_MAX_PENDING_AGE = std::chrono::seconds(1);
+    static constexpr auto FLUSH_TRY_LOCK_SLICE = std::chrono::milliseconds(10);
+
     /// <batch_iterator>
     ////////////////////////////////////////////////////////////////////////////////////////////////////
     //  TieredSVS_BatchIterator //
@@ -482,6 +520,7 @@ public:
 #ifdef BUILD_TESTS
 public:
     backend_index_t *GetBackendIndex() { return this->backendIndex; }
+    static constexpr size_t greedyScanRatio() { return GREEDY_SCAN_RATIO; }
     void submitSingleJob(AsyncJob *job) { Base::submitSingleJob(job); }
     void submitJobs(vecsim_stl::vector<AsyncJob *> &jobs) { Base::submitJobs(jobs); }
 
@@ -497,7 +536,7 @@ public:
         }
     }
     size_t indexMetaDataCapacity() const override {
-        std::shared_lock<std::shared_mutex> flat_lock(this->flatIndexGuard);
+        std::shared_lock flat_lock(this->flatIndexGuard);
         return this->frontendIndex->indexMetaDataCapacity() +
                this->backendIndex->indexMetaDataCapacity();
     }
@@ -561,13 +600,35 @@ private:
         auto *insert_job = static_cast<SVSInsertJob *>(job);
         auto *job_index = static_cast<TieredSVSIndex<DataType> *>(insert_job->index);
         InsertJobOutcome outcome;
+        std::vector<SVSInsertJob *> ingested;
         {
             // prevent parallel execution with index initilizing job
             std::shared_lock<std::shared_mutex> lock(job_index->updateJobMutex);
-            outcome = job_index->executeInsertJob(insert_job);
+            outcome = job_index->executeInsertJob(insert_job, ingested);
         }
 
-        if (outcome == InsertJobOutcome::Completed) {
+        switch (outcome) {
+        case InsertJobOutcome::Completed:
+            delete job;
+            break;
+        case InsertJobOutcome::Parked:
+            // Relabel resubmits it; this dispatch does not count.
+            break;
+        case InsertJobOutcome::Deferred:
+            // Outside updateJobMutex: flushing may wait for queries to leave the flat buffer, and
+            // the jobs that take updateJobMutex exclusively (init, GC) must not wait behind that.
+            job_index->deferFlatRemoval(ingested);
+            [[fallthrough]];
+        case InsertJobOutcome::AlreadyTaken:
+            job_index->releaseInsertJob(insert_job);
+            break;
+        }
+    }
+
+    // The pool is done with the job, or its vector is out of the flat buffer; the later of the
+    // two deletes it.
+    void releaseInsertJob(SVSInsertJob *job) {
+        if (job->owners.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             delete job;
         }
     }
@@ -761,20 +822,60 @@ private:
         }
     }
 
+    // Caller holds flatIndexGuard exclusively.
     idType setAndSaveInvalidJob(AsyncJob *job) override {
-        waitForJob(static_cast<SVSInsertJob *>(job));
+        auto *insert_job = static_cast<SVSInsertJob *>(job);
+        waitForJob(insert_job);
+        {
+            // Nobody may ingest it from now on; its own dispatch finds it invalid and deletes it.
+            std::lock_guard<std::mutex> lock(readyJobsGuard);
+            removeReadyJob(insert_job);
+        }
         return Base::setAndSaveInvalidJob(job);
     }
 
-    enum class InsertJobOutcome { Completed, Parked };
+    // Completed: nothing to ingest, the job is the caller's to delete. Parked: a relabel holds it
+    // and resubmits it. Deferred: `ingested` holds this job and any others this worker took along,
+    // all in the backend and waiting to be dropped from the flat buffer. AlreadyTaken: another
+    // worker ingested (or is ingesting) this job's vector.
+    enum class InsertJobOutcome { Completed, Parked, Deferred, AlreadyTaken };
 
-    InsertJobOutcome executeInsertJob(SVSInsertJob *job) {
+    // Caller holds readyJobsGuard.
+    void removeReadyJob(SVSInsertJob *job) {
+        if (job->readyIndex == SVSInsertJob::NOT_READY) {
+            return;
+        }
+        auto *last = readyJobs.back();
+        readyJobs[job->readyIndex] = last;
+        last->readyIndex = job->readyIndex;
+        readyJobs.pop_back();
+        job->readyIndex = SVSInsertJob::NOT_READY;
+    }
+
+    // Pending -> Executing, so no other worker ingests the same vector. Caller holds
+    // flatIndexGuard (shared suffices: relabel writes the status under it exclusively).
+    bool claimInsertJob(SVSInsertJob *job) {
+        auto expected = SVSInsertJob::Status::Pending;
+        return job->isValid && job->status.compare_exchange_strong(
+                                   expected, SVSInsertJob::Status::Executing,
+                                   std::memory_order_acq_rel, std::memory_order_relaxed);
+    }
+
+    InsertJobOutcome executeInsertJob(SVSInsertJob *job, std::vector<SVSInsertJob *> &ingested) {
         auto svs_index = GetSVSIndex();
 
         // Note that accessing the job fields should occur with flat index guard held (here and
-        // later).
-        this->flatIndexGuard.lock_shared();
-        if (!job->isValid) {
+        // later). Ahead of waiting writers: the flusher waiting for the flat lock is batching up
+        // exactly this job's completion, so stalling here would starve the batch.
+        this->flatIndexGuard.lock_shared_priority();
+        auto status = job->status.load(std::memory_order_acquire);
+        // Another worker took this job's vector along. The dispatch is still a worker's turn at
+        // ingesting, so it takes a ready job instead of returning empty-handed; otherwise the
+        // backlog's tail, whose jobs sit behind thousands of such no-ops in the queue, waits for
+        // them all to be dispatched.
+        const bool own_taken =
+            status == SVSInsertJob::Status::Executing || status == SVSInsertJob::Status::Done;
+        if (!own_taken && !job->isValid) {
             this->flatIndexGuard.unlock_shared();
             // Job has been invalidated in the meantime - nothing to execute, and remove it from the
             // lookup.
@@ -784,28 +885,136 @@ private:
             return InsertJobOutcome::Completed;
         }
 
-        if (job->status.load(std::memory_order_relaxed) == SVSInsertJob::Status::Delayed) {
+        if (!own_taken && status == SVSInsertJob::Status::Delayed) {
             job->status.store(SVSInsertJob::Status::Parked, std::memory_order_relaxed);
             this->flatIndexGuard.unlock_shared();
             // Relabel owns resubmission. It may already have resumed the job after this unlock.
             return InsertJobOutcome::Parked;
         }
 
-        // Copy the vector blob out of the flat buffer while holding flatIndexGuard, so we
-        // can release the flat lock before indexing into the SVS backend
-        size_t data_size = this->frontendIndex->getStoredDataSize();
-        auto blob_copy = this->getAllocator()->allocate_unique(data_size);
-        memcpy(blob_copy.get(), this->frontendIndex->getDataByInternalId(job->id), data_size);
+        // This job, plus as many ready ones as the flat buffer's size warrants (see
+        // GREEDY_SCAN_RATIO): the pool alternates one insert job per query, and queries get slow
+        // in proportion to this buffer.
+        const size_t flat_size = this->frontendIndex->indexSize();
+        size_t extra = flat_size / GREEDY_SCAN_RATIO;
+        if (own_taken) {
+            extra = std::max<size_t>(extra, 1);
+        }
+        {
+            std::lock_guard<std::mutex> lock(readyJobsGuard);
+            if (!own_taken && claimInsertJob(job)) {
+                removeReadyJob(job);
+                ingested.push_back(job);
+            }
+            while (extra > 0 && !readyJobs.empty()) {
+                auto *ready = readyJobs.back();
+                removeReadyJob(ready);
+                // Delayed/parked by a relabel: left to its own dispatch.
+                if (claimInsertJob(ready)) {
+                    ingested.push_back(ready);
+                    extra--;
+                }
+            }
+        }
+        if (ingested.empty()) {
+            // Nothing ready, and this job was taken (possibly between our status check and the
+            // CAS).
+            this->flatIndexGuard.unlock_shared();
+            return InsertJobOutcome::AlreadyTaken;
+        }
 
-        job->status.store(SVSInsertJob::Status::Executing, std::memory_order_release);
+        // Copy the vector blobs out of the flat buffer while holding flatIndexGuard, so we
+        // can release the flat lock before indexing into the SVS backend
+        const size_t data_size = this->frontendIndex->getStoredDataSize();
+        auto blobs = this->getAllocator()->allocate_unique(data_size * ingested.size());
+        auto *dst = static_cast<char *>(blobs.get());
+        for (auto *ingested_job : ingested) {
+            memcpy(dst, this->frontendIndex->getDataByInternalId(ingested_job->id), data_size);
+            dst += data_size;
+        }
         this->flatIndexGuard.unlock_shared();
 
-        svs_index->addVector(blob_copy.get(), job->label);
+        const auto *src = static_cast<const char *>(blobs.get());
+        for (auto *ingested_job : ingested) {
+            svs_index->addVector(src, ingested_job->label);
+            src += data_size;
+            // The vector is now in both tiers (queries dedup by label); the caller queues the flat
+            // copy for a batched drop.
+            ingested_job->status.store(SVSInsertJob::Status::Done, std::memory_order_release);
+        }
+        return InsertJobOutcome::Deferred;
+    }
 
-        job->status.store(SVSInsertJob::Status::Done, std::memory_order_release);
-        // Remove the vector and the insert job from the flat buffer.
-        this->removeIngestedVectorFromFlat(job);
-        return InsertJobOutcome::Completed;
+    // Queue the job for removal from the flat buffer and become the flusher if there is none.
+    // Uncontended this drops the vector right away, as the per-job removal did; under contention
+    // the flusher is the only worker waiting on the flat write lock and everything completed
+    // meanwhile is dropped under its single acquisition.
+    void deferFlatRemoval(const std::vector<SVSInsertJob *> &jobs) {
+        {
+            std::lock_guard<std::mutex> lock(pendingRemovalsGuard);
+            if (pendingRemovals.empty()) {
+                pendingSince = std::chrono::steady_clock::now();
+            }
+            pendingRemovals.insert(pendingRemovals.end(), jobs.begin(), jobs.end());
+            if (removalFlushInProgress) {
+                return;
+            }
+            removalFlushInProgress = true;
+        }
+        flushDeferredRemovals();
+    }
+
+    // Caller has claimed the flusher role (removalFlushInProgress). Keeps draining until no job
+    // was queued behind the last batch, then releases the role, so nothing is left behind.
+    void flushDeferredRemovals() {
+        std::vector<SVSInsertJob *> batch;
+        while (true) {
+            std::chrono::steady_clock::time_point since;
+            {
+                std::lock_guard<std::mutex> lock(pendingRemovalsGuard);
+                if (pendingRemovals.empty()) {
+                    removalFlushInProgress = false;
+                    return;
+                }
+                batch.swap(pendingRemovals);
+                since = pendingSince;
+            }
+            executeTracingCallback("InsertJob::before_flat_flush");
+            acquireFlatForFlush(batch.size(), since);
+            for (auto *job : batch) {
+                this->removeIngestedVectorFromFlatLocked(job);
+            }
+            // Worth pausing queries for: a fixed share of what they would scan anyway.
+            flushThreshold = std::max(FLUSH_MIN_BATCH, this->frontendIndex->indexSize() / 16);
+            this->flatIndexGuard.unlock();
+            // Detached under the lock above, so no lookup or waiter can still reach them; the
+            // pool's dispatch may still be due, in which case it deletes them.
+            for (auto *job : batch) {
+                releaseInsertJob(job);
+            }
+            batch.clear();
+        }
+    }
+
+    // Take flatIndexGuard exclusively for a flush. Opportunistic first: queries keep entering and
+    // the lock is taken in a moment none is inside, which under load may never come. Once the
+    // batch (this one plus what queued behind it) is worth a pause, or has waited long enough,
+    // hold new queries back and take the lock as soon as the ones inside leave. Only this one
+    // worker ever waits here; the others keep ingesting, as their insert jobs read the flat buffer
+    // ahead of the waiting writer.
+    void acquireFlatForFlush(size_t batch_size, std::chrono::steady_clock::time_point since) {
+        while (!this->flatIndexGuard.try_lock_for(FLUSH_TRY_LOCK_SLICE)) {
+            size_t queued;
+            {
+                std::lock_guard<std::mutex> lock(pendingRemovalsGuard);
+                queued = pendingRemovals.size();
+            }
+            if (batch_size + queued >= flushThreshold ||
+                std::chrono::steady_clock::now() - since >= FLUSH_MAX_PENDING_AGE) {
+                this->flatIndexGuard.lock();
+                return;
+            }
+        }
     }
 
     std::vector<labelType> initSVSIndex(size_t availableThreads) {
@@ -934,6 +1143,10 @@ public:
     }
 
     ~TieredSVSIndex() {
+        // No worker runs at this point, and a flusher never leaves a job behind; whatever would
+        // still be here is owned (and deleted) by the base class lookups.
+        assert(pendingRemovals.empty());
+        // readyJobs only points into labelToInsertJobs, which the base class deletes.
         // Delete all the pending consolidate jobs
         for (auto &jobs : this->labelToConsolidateJobs) {
             for (auto *job : jobs.second) {
@@ -1122,9 +1335,12 @@ public:
     // Create a pending insert job for a vector already buffered in the frontend index
     // Caller must hold flatIndexGuard exclusively.
     TieredInsertJob *createInsertJob(labelType label, idType flat_id) {
-        TieredInsertJob *job = new (this->allocator)
+        auto *job = new (this->allocator)
             SVSInsertJob(this->allocator, label, flat_id, executeInsertJobWrapper, this);
         this->registerInsertJob(label, job);
+        std::lock_guard<std::mutex> lock(readyJobsGuard);
+        job->readyIndex = readyJobs.size();
+        readyJobs.push_back(job);
         return job;
     }
 

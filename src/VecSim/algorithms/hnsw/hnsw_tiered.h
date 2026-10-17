@@ -1617,7 +1617,7 @@ TieredHNSWIndex<DataType, DistType>::TieredHNSW_BatchIterator::TieredHNSW_BatchI
       index(index), backend_index_lock(index->mainIndexGuard, std::defer_lock),
       flat_iterator(UNINITIALIZED), hnsw_iterator(UNINITIALIZED) {
     {
-        std::shared_lock<std::shared_mutex> flat_index_lock(this->index->flatIndexGuard);
+        std::shared_lock flat_index_lock(this->index->flatIndexGuard);
         this->flat_iterator =
             this->index->frontendIndex->newBatchIterator(query_vector, queryParams);
     }

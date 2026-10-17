@@ -1288,6 +1288,133 @@ TYPED_TEST(SVSTieredIndexTest, relabelVectorCannotLandInsideAnUpdateJobsWindow) 
 
 #endif // HAVE_SVS_REPLACE_EXTERNAL_ID
 
+// A query holds the flat buffer shared for its whole brute-force scan, and every insert job used to
+// end by taking that lock exclusively to drop its vector. Under query load the workers piled up
+// there one by one, the pool ran out of threads, and the buffer never shrank. Now the jobs hand
+// the drop to a single flusher: while a reader holds the buffer, all other workers still carry
+// their vectors into the backend, exactly one worker waits for the lock, and once the reader lets
+// go the whole batch is dropped under a single acquisition.
+TYPED_TEST(SVSTieredIndexTest, insertJobsKeepIngestingWhileAQueryHoldsTheFlatBuffer) {
+    constexpr size_t dim = 4;
+    constexpr size_t n = 64;
+    SVSParams params = {.type = TypeParam::get_index_type(),
+                        .dim = dim,
+                        .metric = VecSimMetric_L2,
+                        .multi = TypeParam::isMulti(),
+                        .quantBits = TypeParam::get_quant_bits()};
+    VecSimParams svs_params = CreateParams(params);
+    auto mock_thread_pool = tieredIndexMock();
+    if (mock_thread_pool.thread_pool_size < 2) {
+        GTEST_SKIP() << "needs a second worker to keep ingesting past the blocked flusher";
+    }
+    // Thresholds of 1: the first vector builds the backend, every later one gets an insert job.
+    auto *tiered_index = this->CreateTieredSVSIndex(svs_params, mock_thread_pool, 1, 1);
+    ASSERT_INDEX(tiered_index);
+
+    TEST_DATA_T vector[dim];
+    GenerateVector<TEST_DATA_T>(vector, dim, 0);
+    VecSimIndex_AddVector(tiered_index, vector, 0);
+    mock_thread_pool.init_threads();
+    mock_thread_pool.thread_pool_join();
+    ASSERT_EQ(tiered_index->GetFlatIndex()->indexSize(), 0);
+    ASSERT_EQ(tiered_index->GetBackendIndex()->indexSize(), 1);
+
+    for (size_t i = 1; i <= n; i++) {
+        GenerateVector<TEST_DATA_T>(vector, dim, i);
+        VecSimIndex_AddVector(tiered_index, vector, i);
+    }
+    ASSERT_EQ(tiered_index->GetFlatIndex()->indexSize(), n);
+    ASSERT_EQ(mock_thread_pool.jobQ.size(), n);
+
+    std::atomic<size_t> flushes{0};
+    tiered_index->registerTracingCallback("InsertJob::before_flat_flush", [&]() { flushes++; });
+
+    // A query in the middle of scanning the buffer.
+    tiered_index->acquireSharedLocks();
+    mock_thread_pool.init_threads();
+
+    // Every job but the flusher's must complete its backend insert without the flat lock. The
+    // raw backend size is read without going through the tier's locks, which a waiting writer
+    // would now (correctly) hold us out of.
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (tiered_index->GetBackendIndex()->indexSize() < 1 + n &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(tiered_index->GetBackendIndex()->indexSize(), 1 + n)
+        << "workers blocked behind the reader instead of ingesting";
+    // Nothing was dropped from the buffer yet, nobody could.
+    EXPECT_EQ(tiered_index->GetFlatIndex()->indexSize(), n);
+
+    tiered_index->releaseSharedLocks();
+    mock_thread_pool.thread_pool_join();
+
+    ASSERT_EQ(tiered_index->GetFlatIndex()->indexSize(), 0);
+    ASSERT_EQ(tiered_index->GetBackendIndex()->indexSize(), 1 + n);
+    for (size_t i = 0; i <= n; i++) {
+        ASSERT_TRUE(tiered_index->GetSVSIndex()->isLabelExists(i)) << "label " << i;
+    }
+    // At least one flush happened after the reader released, and the batch it carried held many
+    // vectors: far fewer flushes than vectors is the batching this test is about.
+    ASSERT_GE(flushes.load(), 1u);
+    ASSERT_LT(flushes.load(), n);
+    ASSERT_EQ(tiered_index->indexSize(), 1 + n);
+}
+
+// The pool hands a worker one insert job per query. Against a large flat buffer a query scans for
+// hundreds of milliseconds while an insert takes one, so one vector per dispatch cannot drain the
+// backlog that makes the scans long. A dispatched insert job therefore takes more ready jobs along,
+// in proportion to the buffer; the pool's later dispatch of those is a no-op that lets go of them.
+TYPED_TEST(SVSTieredIndexTest, insertJobIngestsMoreVectorsTheLargerTheFlatBuffer) {
+    constexpr size_t dim = 4;
+    constexpr size_t ratio = TieredSVSIndex<TEST_DATA_T>::greedyScanRatio();
+    constexpr size_t n = 3 * ratio;
+    SVSParams params = {.type = TypeParam::get_index_type(),
+                        .dim = dim,
+                        .metric = VecSimMetric_L2,
+                        .multi = TypeParam::isMulti(),
+                        .quantBits = TypeParam::get_quant_bits()};
+    VecSimParams svs_params = CreateParams(params);
+    auto mock_thread_pool = tieredIndexMock();
+    // Room for all of them in the buffer, so none takes the direct path.
+    TieredIndexParams tiered_params =
+        this->CreateTieredSVSParams(svs_params, mock_thread_pool, 1, 1);
+    tiered_params.flatBufferLimit = 2 * n;
+    auto *tiered_index = this->CreateTieredSVSIndex(tiered_params, mock_thread_pool);
+    ASSERT_INDEX(tiered_index);
+
+    TEST_DATA_T vector[dim];
+    GenerateVector<TEST_DATA_T>(vector, dim, 0);
+    VecSimIndex_AddVector(tiered_index, vector, 0);
+    mock_thread_pool.init_threads();
+    mock_thread_pool.thread_pool_join();
+    ASSERT_EQ(tiered_index->GetBackendIndex()->indexSize(), 1);
+
+    for (size_t i = 1; i <= n; i++) {
+        GenerateVector<TEST_DATA_T>(vector, dim, i);
+        VecSimIndex_AddVector(tiered_index, vector, i);
+    }
+    ASSERT_EQ(tiered_index->GetFlatIndex()->indexSize(), n);
+    ASSERT_EQ(mock_thread_pool.jobQ.size(), n);
+
+    // One dispatch: its own vector plus n / ratio more, all dropped from the buffer right away as
+    // nothing holds it.
+    mock_thread_pool.thread_iteration();
+    ASSERT_EQ(tiered_index->GetBackendIndex()->indexSize(), 1 + 1 + n / ratio);
+    ASSERT_EQ(tiered_index->GetFlatIndex()->indexSize(), n - 1 - n / ratio);
+    ASSERT_EQ(mock_thread_pool.jobQ.size(), n - 1) << "the taken jobs stay queued as no-ops";
+    ASSERT_EQ(tiered_index->indexSize(), 1 + n);
+
+    // The rest, including the no-op dispatches of the jobs taken above.
+    mock_thread_pool.init_threads();
+    mock_thread_pool.thread_pool_join();
+    ASSERT_EQ(tiered_index->GetFlatIndex()->indexSize(), 0);
+    ASSERT_EQ(tiered_index->GetBackendIndex()->indexSize(), 1 + n);
+    for (size_t i = 0; i <= n; i++) {
+        ASSERT_TRUE(tiered_index->GetSVSIndex()->isLabelExists(i)) << "label " << i;
+    }
+}
+
 TYPED_TEST(SVSTieredIndexTestBasic, addVectorDuringInitializationWithFullFlatBuffer) {
     constexpr size_t dim = 4;
     constexpr size_t n = 8;

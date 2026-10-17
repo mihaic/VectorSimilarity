@@ -13,6 +13,7 @@
 #include "VecSim/query_result_definitions.h"
 #include "VecSim/utils/query_result_utils.h"
 #include "VecSim/utils/updatable_heap.h"
+#include "VecSim/utils/writer_preferring_shared_mutex.h"
 #include "VecSim/utils/vec_utils.h"
 #include "unit_test_utils.h"
 #include "VecSim/containers/vecsim_results_container.h"
@@ -1204,6 +1205,63 @@ TEST(CommonAPITest, testSetTestLogContext) {
 
     ASSERT_TRUE(found) << "Log message not found in log file: " << log_file;
     VecSimIndex_Free(index);
+}
+
+// The tiered flat buffer lock must let a waiting writer in ahead of readers that arrive after it,
+// otherwise a steady stream of overlapping readers (queries scanning the buffer) starves the
+// writers (insert jobs dropping ingested vectors) forever. glibc's default rwlock prefers readers;
+// this one must not. Readers that ask for priority (the insert jobs the writer is batching up)
+// are the one exception and must get in while the writer waits.
+TEST(UtilsTests, writerPreferringSharedMutexBlocksLateReadersBehindAWaitingWriter) {
+    WriterPreferringSharedMutex mutex;
+    std::atomic<bool> writer_started{false}, writer_done{false}, late_reader_done{false};
+    std::atomic<int> order{0};
+    int writer_order = 0, late_reader_order = 0;
+
+    // First reader is inside.
+    mutex.lock_shared();
+
+    std::thread writer([&] {
+        writer_started = true;
+        mutex.lock();
+        writer_order = ++order;
+        mutex.unlock();
+        writer_done = true;
+    });
+    while (!writer_started) {
+        std::this_thread::yield();
+    }
+    // Long enough for the writer to be queued on the lock.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    ASSERT_FALSE(writer_done) << "a writer got in past a reader holding the lock";
+
+    std::thread late_reader([&] {
+        mutex.lock_shared();
+        late_reader_order = ++order;
+        mutex.unlock_shared();
+        late_reader_done = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_FALSE(late_reader_done) << "a reader arriving behind a waiting writer got in first";
+
+    // A timed attempt neither succeeds while a reader is inside nor holds anyone back.
+    ASSERT_FALSE(mutex.try_lock_for(std::chrono::milliseconds(10)));
+
+    // A priority reader is not held back by the waiting writer.
+    std::atomic<bool> priority_reader_done{false};
+    std::thread priority_reader([&] {
+        mutex.lock_shared_priority();
+        priority_reader_done = true;
+        mutex.unlock_shared();
+    });
+    priority_reader.join();
+    ASSERT_TRUE(priority_reader_done);
+    ASSERT_FALSE(writer_done);
+
+    mutex.unlock_shared();
+    writer.join();
+    late_reader.join();
+    EXPECT_LT(writer_order, late_reader_order);
 }
 
 TEST(UtilsTests, testMockThreadPool) {

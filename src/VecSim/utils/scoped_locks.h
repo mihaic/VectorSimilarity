@@ -21,15 +21,18 @@ public:
     virtual ~Lockable() = default;
 };
 
-// Adapts a std::shared_mutex, locked/unlocked for shared (read) access, to Lockable.
-class SharedMutexLockable : public Lockable {
-    std::shared_mutex &guard;
+// Adapts any SharedMutex (std::shared_mutex, WriterPreferringSharedMutex, ...), locked/unlocked
+// for shared (read) access, to Lockable.
+template <typename SharedMutex>
+class SharedMutexLockableT : public Lockable {
+    SharedMutex &guard;
 
 public:
-    explicit SharedMutexLockable(std::shared_mutex &guard) : guard(guard) {}
+    explicit SharedMutexLockableT(SharedMutex &guard) : guard(guard) {}
     void lock() const override { guard.lock_shared(); }
     void unlock() const override { guard.unlock_shared(); }
 };
+using SharedMutexLockable = SharedMutexLockableT<std::shared_mutex>;
 
 // RAII acquisition of zero, one or two Lockables, so callers can plug in whatever locking
 // (or none) they need without repeating the lock/unlock bookkeeping.

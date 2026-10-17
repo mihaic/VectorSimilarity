@@ -17,6 +17,7 @@
 #include "VecSim/utils/query_result_utils.h"
 #include "VecSim/utils/alignment.h"
 #include "VecSim/utils/scoped_locks.h"
+#include "VecSim/utils/writer_preferring_shared_mutex.h"
 
 #include <algorithm>
 #include <atomic>
@@ -148,9 +149,12 @@ protected:
     void *jobQueueCtx; // External context to be sent to the submit callback.
     SubmitCB SubmitJobsToQueue;
 
-    mutable std::shared_mutex flatIndexGuard;
+    // Writer-preferring: queries hold this shared for a whole brute-force scan of the buffer,
+    // and the jobs that drop ingested vectors need it exclusively. With a reader-preferring lock
+    // the writers starve under query load, the buffer never shrinks and the scans never shorten.
+    mutable WriterPreferringSharedMutex flatIndexGuard;
     mutable std::shared_mutex mainIndexGuard;
-    SharedMutexLockable flatIndexLockable{flatIndexGuard};
+    SharedMutexLockableT<WriterPreferringSharedMutex> flatIndexLockable{flatIndexGuard};
     SharedMutexLockable mainIndexLockable{mainIndexGuard};
 
     // Locking behavior for topKQuery/rangeQuery
@@ -310,7 +314,13 @@ public:
 
     // Remove a vector and its insert job from the flat buffer
     void removeIngestedVectorFromFlat(TieredInsertJob *job) {
-        std::lock_guard<std::shared_mutex> flat_lock(this->flatIndexGuard);
+        std::lock_guard flat_lock(this->flatIndexGuard);
+        removeIngestedVectorFromFlatLocked(job);
+    }
+
+    // Same, for a caller already holding flatIndexGuard exclusively (e.g. to drop a batch of
+    // ingested vectors under one acquisition).
+    void removeIngestedVectorFromFlatLocked(TieredInsertJob *job) {
         // The job might have been invalidated due to overwrite in the meantime. In this case,
         // it was already deleted and the job has been evicted. Otherwise, we need to do it now.
         if (!job->isValid) {
@@ -376,7 +386,7 @@ public:
         const bool backend_cannot_report = svs_backend && svs_backend->isCompressed();
 #endif
 
-        std::shared_lock<std::shared_mutex> flat_lock(this->flatIndexGuard);
+        std::shared_lock flat_lock(this->flatIndexGuard);
         const size_t before_flat = vectors_output.size();
         this->frontendIndex->getDataByLabel(label, vectors_output);
 #if HAVE_SVS
@@ -524,7 +534,7 @@ template <typename DataType, typename DistType>
 VecSimQueryReply *
 VecSimTieredIndex<DataType, DistType>::topKQueryImp(const void *queryBlob, size_t k,
                                                     VecSimQueryParams *queryParams) const {
-    std::shared_lock<std::shared_mutex> flat_lock(this->flatIndexGuard);
+    std::shared_lock flat_lock(this->flatIndexGuard);
 
     // If the flat buffer is empty, we can simply query the main index.
     if (this->frontendIndex->indexSize() == 0) {
@@ -675,7 +685,7 @@ size_t VecSimTieredIndex<DataType, DistType>::indexLabelCount() const {
     // This is a debug-only method for tiered indexes that computes the union of labels
     // from both frontend and backend indexes. It requires locking and is time-consuming.
     // !!! Note: this should only be called in debug mode for tiered indexes !!!
-    std::shared_lock<std::shared_mutex> flat_lock(this->flatIndexGuard);
+    std::shared_lock flat_lock(this->flatIndexGuard);
     std::shared_lock<std::shared_mutex> main_lock(this->mainIndexGuard);
     return computeUnifiedIndexLabelsSetUnsafe().size();
 }
@@ -769,7 +779,7 @@ VecSimDebugInfoIterator *VecSimTieredIndex<DataType, DistType>::debugInfoIterato
     // Acquire shared locks to safely access each sub-index's debug info during background indexing.
     // Only hold each lock while accessing its respective index to minimize contention.
     {
-        std::shared_lock<std::shared_mutex> flat_lock(this->flatIndexGuard);
+        std::shared_lock flat_lock(this->flatIndexGuard);
         infoIterator->addInfoField(VecSim_InfoField{
             .fieldName = VecSimCommonStrings::FRONTEND_INDEX_STRING,
             .fieldType = INFOFIELD_ITERATOR,
